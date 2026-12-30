@@ -1,0 +1,184 @@
+# Podman-compatible compose stack — Phase 0 foundations.
+# No Docker-only features. Works under `podman compose` and `podman-compose`.
+#
+# Single local entry point: nginx on host port ${NGINX_PORT:-8080}.
+#   /       -> Next.js web (placeholder 404 until /web exists, P1-5)
+#   /api/   -> Spring Cloud Gateway (503 until P2-1 provides the real image)
+#   /ws/    -> Spring Cloud Gateway (WebSocket upgrade; 503 until P2-1)
+#
+# Secrets come from .env (gitignored); see .env.example. Nothing secret lives here.
+# Infra UIs (RabbitMQ management, Mailpit, RustFS console) are exposed on host ports
+# for local development only — documented per service below. Production (Phase 7)
+# puts everything behind the AWS reverse proxy and drops these host mappings.
+
+name: ttgameassistant
+
+services:
+  nginx:
+    image: docker.io/library/nginx:1.30.9-alpine
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    depends_on:
+      gateway:
+        condition: service_started
+      web:
+        condition: service_started
+      identity:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - ttga
+
+  # Next.js 16 web app (P0-3b). Dev mode for Phase 0; a standalone build
+  # image replaces this in a later phase. NOT exposed on a host port —
+  # nginx is the single entry point (hard rule 7).
+  web:
+    image: docker.io/library/node:24-alpine
+    working_dir: /app
+    command: ["sh", "-c", "npm ci --no-audit --no-fund && npm run dev"]
+    volumes:
+      - ../web:/app
+      - web-node-modules:/app/node_modules
+    environment:
+      NODE_ENV: development
+      WATCHPACK_POLLING: "true"
+    depends_on:
+      gateway:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - ttga
+
+  # Identity service (P0-3): first real Spring Boot service. Built from source
+  # with the Gradle wrapper inside a JDK container; listens on 8081 (container).
+  # Not exposed on a host port — nginx routes /api/ here (hard rule 7).
+  identity:
+    image: docker.io/library/eclipse-temurin:25-jdk-noble
+    working_dir: /workspace
+    command: ["sh", "-c", "./gradlew :services:identity:bootRun --no-daemon"]
+    volumes:
+      - ../:/workspace
+      - gradle-home:/root/.gradle
+    environment:
+      GRADLE_USER_HOME: /root/.gradle
+      SERVER_PORT: "8081"
+    depends_on:
+      postgres:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/api/health > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    networks:
+      - ttga
+
+  # Placeholder until P2-1 ships the real Spring Cloud Gateway image.
+  # nginx returns 503 for /api/ and /ws/ while this is absent; the block
+  # itself is kept so the topology is already correct.
+  gateway:
+    image: docker.io/library/nginx:1.30.9-alpine
+    volumes:
+      - ./nginx/gateway-stub.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - ttga
+
+  postgres:
+    image: docker.io/library/postgres:18
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ttga}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ttga}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ttga} -d ${POSTGRES_DB:-ttga}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - ttga
+
+  rabbitmq:
+    image: docker.io/library/rabbitmq:4.4.2-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-ttga}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    ports:
+      # Management UI: http://localhost:15672 (dev only; see header note)
+      - "15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - ttga
+
+  rustfs:
+    # S3-compatible object storage (replaces MinIO — see docs/tasks/P0-2.md).
+    # Env var names verified empirically on 2026-12-30: RUSTFS_ACCESS_KEY /
+    # RUSTFS_SECRET_KEY (not ROOT_USER/ROOT_PASSWORD — those warn and fall
+    # back to built-in defaults). /health returns 200; / returns 403 (auth).
+    image: docker.io/rustfs/rustfs:1.1.0
+    command: ["server", "/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}
+    ports:
+      # S3 API + console: http://localhost:9000 (dev only; see header note)
+      - "9000:9000"
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/bin/curl", "-f", "http://localhost:9000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - ttga
+
+  mailpit:
+    # Mail catcher: http://localhost:8025 (dev only; see header note)
+    image: docker.io/axllent/mailpit:v1.35.1
+    ports:
+      - "8025:8025"
+    healthcheck:
+      # Mailpit has no `health` subcommand; its API info endpoint returns 200.
+      test: ["CMD", "wget", "-qO-", "http://localhost:8025/api/v1/info"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - ttga
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+  rustfs-data:
+  web-node-modules:
+  gradle-home:
+
+networks:
+  ttga:
+    driver: bridge

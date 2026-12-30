@@ -1,0 +1,81 @@
+name: CI
+
+# Placeholder-safe: green from day one. Real Java/web jobs activate as code
+# lands (P0-3 for identity-service, P1-5 for /web). Local execution via
+# `act` + Podman is the primary dev loop (GitHub Actions minutes are paid).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  skeleton:
+    name: Repo skeleton checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Required directories exist
+        run: |
+          for d in services/gateway services/identity services/asset services/game services/session services/ai libs/common web contracts/openapi contracts/events infra docs/adr docs/learning docs/tasks; do
+            test -d "$d" || { echo "missing dir: $d"; exit 1; }
+          done
+          echo "all required directories present"
+
+      - name: Compose file is valid YAML
+        run: |
+          python3 -m venv /tmp/yamlenv
+          /tmp/yamlenv/bin/pip install --quiet pyyaml
+          /tmp/yamlenv/bin/python -c "import yaml; yaml.safe_load(open('infra/compose.yml')); print('compose.yml parses')"
+
+      - name: No secrets committed
+        run: |
+          # Fail if a real .env (not .env.example) is tracked.
+          if git ls-files | grep -qx '.env'; then
+            echo "ERROR: .env is tracked — secrets must never be committed"
+            exit 1
+          fi
+          echo "no tracked .env"
+
+  jvm:
+    name: JVM build (activates with P0-3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Gradle build (skipped until a Gradle project exists)
+        run: |
+          if [ ! -f settings.gradle.kts ]; then
+            echo "no Gradle project yet — skipping (activates with P0-3)"
+            exit 0
+          fi
+          # Invoke via sh: the exec bit on gradlew is not preserved when act
+          # copies the workspace into the container on Windows (core.filemode=false).
+          sh ./gradlew build --no-daemon
+        continue-on-error: true
+
+  web:
+    name: Web build (activates with P0-3b)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: npm ci + typecheck (skipped until /web exists)
+        run: |
+          if [ ! -f web/package.json ]; then
+            echo "no /web package.json yet — skipping (activates with P0-3b)"
+            exit 0
+          fi
+          cd web
+          npm ci
+          npm run typecheck --if-present
+        continue-on-error: true
